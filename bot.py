@@ -1,7 +1,7 @@
-# Главное сердце бота: меню, корзина, оформление заказа, уведомления админу.
-
 import asyncio
 import os
+import re
+
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
@@ -27,6 +27,12 @@ except ImportError:
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
+
+def check_phone(phone: str) -> bool:
+    # убираем пробелы, скобки и дефисы: +7 (999) 123-45-67 -> +79991234567
+    cleaned = re.sub(r"[\s\-\(\)]", "", phone)
+    # только + и цифры, ровно 11 цифр, начинается с 7 или 8
+    return bool(re.fullmatch(r"\+?[78]\d{10}", cleaned))
 
 MAIN_KB = ReplyKeyboardMarkup(
     keyboard=[
@@ -214,6 +220,13 @@ async def get_name(message: Message, state: FSMContext):
 
 @dp.message(Order.waiting_phone)
 async def get_phone(message: Message, state: FSMContext):
+    if not check_phone(message.text or ""):
+        await message.answer(
+            "Номер введён неправильно ☎️\n"
+            "Напишите свой номер, как в примере: +71234567891\n"
+            "Можно с пробелами и скобками: +7 (123) 456-78-91 — я всё пойму."
+        )
+        return  # остаёмся здесь — ждём правильный номер
     await state.update_data(phone=message.text)
     await state.set_state(Order.waiting_delivery)
     kb = InlineKeyboardMarkup(
@@ -423,6 +436,84 @@ async def orders_more(call: CallbackQuery, state: FSMContext):
     await state.update_data(orders_offset=offset)
     await send_orders_page(call.message, state)
     await call.answer()
+
+# ---------- управление меню (CRUD, только для админа) ----------
+
+@dp.message(F.text.startswith("/добавить"))
+async def add_menu_item(message: Message):
+    if not is_admin(message):
+        return
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    arg = parts[0].split(maxsplit=1)
+    parts[0] = arg[1].strip() if len(arg) > 1 else ""
+    if not all(parts[:3]):
+        await message.answer(
+            "Формат: /добавить Название | Категория | Цена | Описание\n"
+            "Пример: /добавить Чуду с мясом | Даргинские чуду | 250 | С сочной говядиной"
+        )
+        return
+    name, category, price_text = parts[0], parts[1], parts[2]
+    description = parts[3] if len(parts) > 3 else ""
+    if not price_text.isdigit():
+        await message.answer("Цена должна быть числом. Например: 250")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "INSERT INTO menu (name, description, price, category) VALUES (?, ?, ?, ?)",
+            (name, description, int(price_text), category),
+        )
+        await db.commit()
+        item_id = (await (await db.execute("SELECT last_insert_id()")).fetchone())[0]
+    await message.answer(f"Добавила: {name} — {price_text} ₽ (категория «{category}», номер {item_id})")
+
+
+@dp.message(F.text.startswith("/позиции"))
+async def list_menu_items(message: Message):
+    if not is_admin(message):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT id, name, price, category, IFNULL(available, 1) FROM menu ORDER BY category, id"
+        )
+        rows = await cursor.fetchall()
+    if not rows:
+        await message.answer("В базе пока нет позиций.")
+        return
+    text = "\n".join(
+        f"№{r[0]} | {r[3]} | {r[1]} — {r[2]} ₽" + (" 🚫 стоп" if not r[4] else "")
+        for r in rows
+    )
+    await message.answer(f"📖 Все позиции меню:\n\n{text}\n\nЧтобы изменить: /изменить номер поле значение")
+
+
+@dp.message(F.text.startswith("/изменить"))
+async def edit_menu_item(message: Message):
+    if not is_admin(message):
+        return
+    parts = (message.text or "").split(maxsplit=3)
+    if len(parts) < 4 or not parts[1].isdigit():
+        await message.answer(
+            "Формат: /изменить номер_блюда поле новое_значение\n"
+            "Поля: название, цена, описание, категория\n"
+            "Пример: /изменить 5 цена 300"
+        )
+        return
+    item_id, field, value = int(parts[1]), parts[2].lower(), parts[3].strip()
+    columns = {"название": "name", "цена": "price", "описание": "description", "категория": "category"}
+    if field not in columns:
+        await message.answer("Не знаю такого поля. Можно: название, цена, описание, категория")
+        return
+    if field == "цена" and not value.isdigit():
+        await message.answer("Цена должна быть числом. Например: /изменить 5 цена 300")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("SELECT id FROM menu WHERE id = ?", (item_id,))
+        if await cursor.fetchone() is None:
+            await message.answer(f"Блюда с номером {item_id} нет. Номера смотрятся командой /позиции")
+            return
+        await db.execute(f"UPDATE menu SET {columns[field]} = ? WHERE id = ?", (value, item_id))
+        await db.commit()
+    await message.answer(f"Готово! Блюдо №{item_id}: поле «{field}» теперь «{value}»")
 
 
 # ---------- старт ----------
