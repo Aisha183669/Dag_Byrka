@@ -1,11 +1,13 @@
 meta:
   toolchain:
     name: pip
-    version: "3.14.7"
+    version: "3.12"
   environment: python
+
 build:
   requirementsPath: requirements.txt
   useCache: true
+  
 run:
   scriptName: bot.py
   persistenceMount: /data
