@@ -1,0 +1,12 @@
+meta:
+  toolchain:
+    name: pip
+    version: "3.14.7"
+  environment: python
+build:
+  requirementsPath: requirements.txt
+  useCache: true
+run:
+  scriptName: bot.py
+  persistenceMount: /data
+  containerPort: 80
